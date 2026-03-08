@@ -1,0 +1,12 @@
+{
+  "ui_lang": "日本語",
+  "clone_name": "レオ",
+  "user_name": "餌やり",
+  "clone_avatar": null,
+  "user_avatar": null,
+  "ai_engine": "Local Qwen3.5 (4B)",
+  "patrol_interval_hours": 6,
+  "patrol_auto_start": true,
+  "patrol_crawl_depth": 2,
+  "patrol_max_topics": 18
+}

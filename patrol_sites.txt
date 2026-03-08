@@ -1,0 +1,90 @@
+# Satoクローン 巡回サイト・トピックリスト
+# 
+# ここに記述されたサイトURLやトピックは、定期パトロール機能で自動的に巡回・検索されます。
+# 1行に1つのURLまたはキーワードを記述してください。
+# 空行や「#」で始まる行は無視されます。
+https://developers.google.com/products?hl=ja
+# [技術・ニュースサイト]
+https://www.technologyreview.jp/
+https://techcrunch.com/
+
+#Gemini App: Gemini アプリのヘルプ（使い方・設定）
+https://support.google.com/gemini/
+
+#Google AI Studio: Google AI SDK および開発者向けヘルプ
+https://ai.google.dev/support
+
+#Google Antigravity: Antigravity サポート・ドキュメント
+https://support.google.com/antigravity/
+
+#NotebookLM: NotebookLM ヘルプセンター
+https://support.google.com/notebooklm/
+
+#Vertex AI: Vertex AI のサポートとリソース
+https://cloud.google.com/vertex-ai/docs/support
+
+#Google Cloud Platform (GCP): Google Cloud ヘルプセンター
+https://support.google.com/cloud/
+
+#Cloud Run: Cloud Run 関連のドキュメント・サポート
+https://cloud.google.com/run/docs/support
+
+#Google Kubernetes Engine (GKE): GKE サポートのリソース
+https://cloud.google.com/kubernetes-engine/docs/support
+
+#BigQuery: BigQuery のサポートとヘルプ
+https://cloud.google.com/bigquery/docs/support
+
+#Cloud Storage: Cloud Storage のドキュメントとサポート
+https://cloud.google.com/storage/docs/support
+
+#Firebase: Firebase ヘルプセンター
+https://support.google.com/firebase/
+
+#Cloud Firestore: Firestore サポートのドキュメント
+https://firebase.google.com/docs/firestore/support
+
+#Firebase Authentication: Firebase Auth 関連ヘルプ
+https://firebase.google.com/docs/auth/support
+
+#Google Workspace: Workspace 管理者向けヘルプセンター
+https://support.google.com/a/
+
+#Gmail: Gmail ヘルプセンター
+https://support.google.com/mail/
+
+#Google Drive: Google ドライブ ヘルプ
+https://support.google.com/drive/
+
+#Google Calendar: Google カレンダー ヘルプ
+https://support.google.com/calendar/
+
+#Google Meet: Google Meet ヘルプ
+https://support.google.com/meet/
+
+#Google Search: Google 検索ヘルプセンター
+https://support.google.com/websearch/
+
+#YouTube: YouTube ヘルプ
+https://support.google.com/youtube/
+
+#Google Maps: Google マップ ヘルプ
+https://support.google.com/maps/
+
+#Google Photos: Google フォト ヘルプ
+https://support.google.com/photos/
+
+#Google Play: Google Play ヘルプ
+https://support.google.com/googleplay/
+
+#Chrome Web Store: Chrome ウェブストア ヘルプ
+https://support.google.com/chrome_webstore/
+
+#Google Ads: Google 広告ヘルプ
+https://support.google.com/google-ads/
+
+#Google Analytics 4: アナリティクス ヘルプ
+https://support.google.com/analytics/
+
+#Google Search Console: Search Console ヘルプセンター
+https://support.google.com/webmasters/
