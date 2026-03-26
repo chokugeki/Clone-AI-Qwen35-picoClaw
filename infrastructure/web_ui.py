@@ -17,7 +17,7 @@ import orchestrator
 import importlib
 importlib.reload(orchestrator)
 from orchestrator import run as orchestrator_run, CONTAINER_NAME
-from brain import get_connection, get_brain_stats, search as brain_search, get_body as brain_get_body
+from brain import get_connection, get_brain_stats, search as brain_search, get_body as brain_get_body, get_top_tags
 from crawler_status import get_all_status
 
 # スレッド保存DBのインポート
@@ -458,8 +458,8 @@ with st.sidebar:
     st.markdown("🧠 **AI Engine**")
     selected_engine = st.selectbox(
         "AI Engine",
-        ["Gemini 2.5 Flash", "Local Qwen3.5 (4B)"],
-        index=0 if st.session_state.get("ai_engine", "Gemini 2.5 Flash") == "Gemini 2.5 Flash" else 1,
+        ["Gemini 2.5 Flash", "Local Qwen3.5 (4B)", "BitNet b1.58 (CPU)"],
+        index=0 if st.session_state.get("ai_engine", "Gemini 2.5 Flash") == "Gemini 2.5 Flash" else (1 if "Qwen" in st.session_state.get("ai_engine", "") else 2),
         label_visibility="collapsed"
     )
     
@@ -499,12 +499,41 @@ with st.sidebar:
     try:
         conn = get_connection()
         stats = get_brain_stats(conn)
+        # 最近保存された知識を表示 (視覚的フィードバック強化)
+        sidebar_title("最近の知識 / Recent")
+        try:
+            recent_rows = conn.execute(
+                "SELECT id, title, created_at FROM knowledge ORDER BY created_at DESC LIMIT 5"
+            ).fetchall()
+            if recent_rows:
+                for r in recent_rows:
+                    with st.expander(f"{r['title'][:30]}...", expanded=False):
+                        st.caption(f"ID: {r['id']} | {r['created_at']}")
+                        if st.button(f"詳細 / View #{r['id']}", key=f"details_{r['id']}"):
+                            st.session_state["query"] = r['title']
+                            st.rerun()
+            else:
+                st.caption("知識がまだありません。")
+        except Exception as e:
+            st.error(f"Recent knowledge error: {e}")
+            
+        if st.button("脳をリフレッシュ / Refresh", key="refresh_brain_btn", use_container_width=True):
+            st.rerun()
+            
+        # 頻出タグの表示 (Tag Cloud)
+        top_tags = get_top_tags(conn)
+        if top_tags:
+            sidebar_title("頻出タグ / Top Tags")
+            tag_html = ""
+            for tag in top_tags[:15]:
+                # タグをクリック可能にするためのリンク風スタイル
+                tag_html += f'<span style="background-color: rgba(255, 75, 75, 0.1); border: 1px solid rgba(255, 75, 75, 0.3); border-radius: 4px; padding: 2px 6px; margin: 2px; font-size: 11px; color: #ff4b4b; cursor: pointer; display: inline-block;">#{tag["name"]}</span> '
+            st.markdown(tag_html, unsafe_allow_html=True)
+            if st.button("詳細を検索...", key="search_tags_btn", use_container_width=True):
+                st.session_state["view_mode"] = "knowledge_library"
+                st.rerun()
+
         conn.close()
-        
-        st.metric(label=t["total_knowledge"], value=f"{stats.get('total_knowledge', 0)}")
-        st.metric(label=t["total_tags"], value=f"{stats.get('total_tags', 0)}")
-        st.caption(f"{t['db_size']}: {stats.get('db_size_mb', 0.0)} MB")
-        
     except Exception as e:
         st.error(f"Brain status error: {e}")
 
@@ -517,36 +546,55 @@ with st.sidebar:
         
     try:
         statuses = get_all_status()
+        if statuses:
+            statuses = {jid: s for jid, s in statuses.items() if s.get("site") != "Initial sweep start" and s.get("title") != "Initial sweep start"}
+            
         if not statuses:
             st.info(t["no_crawlers"])
         else:
             for jid, s in statuses.items():
-                c_type = t["type_patrol"] if s['type'] == 'patrol' else t["type_scrape"]
+                c_type_icon = "🚓" if s['type'] == 'patrol' else "🕸️"
                 site = s['site'][:30] + "..." if len(s['site']) > 30 else s['site']
-                total_str = str(s['total']) if s['total'] >= 0 else "?"
                 
                 status_icon = "🏃" if s['status'] == 'running' else "✅" if s['status'] == 'completed' else "❌"
                 
-                with st.expander(f"{status_icon} [{c_type}] {site}", expanded=s['status'] == 'running'):
+                with st.expander(f"{status_icon} {c_type_icon} {site}", expanded=s['status'] == 'running'):
+                    # 進捗と基本情報
                     if s['status'] == "running":
                         st.progress(s['crawled'] / s['total'] if s['total'] > 0 else 0)
-                        st.text(t["progress"].format(s['crawled'], total_str))
-                    else:
-                        st.text(t["state"].format(s['status']))
-                        
-                    st.text(t["data_size"].format(s['data_bytes'] / 1024))
                     
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        st.caption(f"📈 {s['crawled']} / {s['total']}")
+                    with c2:
+                        st.caption(f"💾 {s['data_bytes'] / 1024:.1f} KB")
+                    
+                    # 取得タグ (コンパクトに)
                     tag_list = s.get("tag_list", [])
-                    tag_str = f" ({' '.join(tag_list)})" if tag_list else ""
-                    st.text(t["tags_count"].format(s.get("tags_count", s.get("tags", 0))) + tag_str)
-                    
+                    if tag_list:
+                        st.markdown(f"**🏷️ Tags:** <small>{', '.join(tag_list[:10])}{'...' if len(tag_list) > 10 else ''}</small>", unsafe_allow_html=True)
+                    else:
+                        st.caption("🏷️ Tags: 0")
+
+                    # 直近の成果 (新機能)
+                    findings = s.get("recent_findings", [])
+                    if findings:
+                        st.markdown("**🔍 Found:**")
+                        for find in findings[:3]:
+                            st.markdown(f"- <small>{find}</small>", unsafe_allow_html=True)
+                        
                     updated = s.get('last_updated', '')
                     if updated:
                         try:
                             dt = datetime.fromisoformat(updated)
-                            st.caption(t["updated_at"].format(dt.strftime('%H:%M:%S')))
+                            st.caption(f"🕒 {dt.strftime('%H:%M:%S')}")
                         except ValueError:
                             pass
+                    
+                    if s['status'] != "running":
+                         if st.button(f"削除 / Remove", key=f"del_{jid}", use_container_width=True):
+                             remove_status(jid)
+                             st.rerun()
     except Exception as e:
         st.error(f"Crawler status error: {e}")
 
@@ -566,7 +614,7 @@ with st.sidebar:
         try:
             with open(log_file, "a", encoding="utf-8") as f:
                 subprocess.Popen(
-                    [get_python_executable(), "-u", patrol_script, "--once"],
+                    [get_python_executable(), "-u", patrol_script, "--once", "--ai-engine", st.session_state.get("ai_engine", "Gemini 2.5 Flash")],
                     stdout=f,
                     stderr=subprocess.STDOUT,
                     cwd=project_root
@@ -581,6 +629,9 @@ with st.sidebar:
         # 手動クロール用の独立した深度設定（session_stateで保持）
         if "manual_crawl_depth" not in st.session_state:
             st.session_state["manual_crawl_depth"] = st.session_state.get("patrol_crawl_depth", 1)
+        
+        # ai_engine_arg
+        current_ai_engine = st.session_state.get("ai_engine", "Gemini 2.5 Flash")
             
         manual_depth = st.slider(
             "クロール深度 / Depth",
@@ -599,12 +650,12 @@ with st.sidebar:
                 try:
                     with open(log_file, "a", encoding="utf-8") as f:
                         subprocess.Popen(
-                            [get_python_executable(), "-u", script_path, url_input, str(manual_depth)],
+                            [get_python_executable(), "-u", script_path, url_input, str(manual_depth), current_ai_engine],
                             stdout=f,
                             stderr=subprocess.STDOUT,
                             cwd=project_root
                         )
-                    st.success(t["start_success"])
+                    st.success(f"✅ {t['start_success']}\n\nサイドバーの「最近の知識」または `/ideas` コマンドで結果を確認してください。")
                 except Exception as e:
                     st.error(t["start_failed"].format(e))
             else:
@@ -665,7 +716,7 @@ if not st.session_state["patrol_worker_started"]:
             log_file = os.path.join(log_dir, "app_activity.log")
             with open(log_file, "a", encoding="utf-8") as f:
                 subprocess.Popen(
-                    [get_python_executable(), "-u", patrol_script],  # APScheduler モードで常駐
+                    [get_python_executable(), "-u", patrol_script, "--ai-engine", loaded_s.get("ai_engine", "Gemini 2.5 Flash")],  # APScheduler モードで常駐
                     stdout=f,
                     stderr=subprocess.STDOUT,
                     cwd=project_root
@@ -818,33 +869,55 @@ elif st.session_state["view_mode"] == "chat":
                     else:
                         st.error(t["saved_failed"].format("DB Error"))
                         
-    elif st.session_state["view_mode"] == "knowledge_library":
-        st.title(t["lib_title"])
-        if st.button(t["lib_back"]):
-            st.session_state["view_mode"] = "chat"
-            st.rerun()
+elif st.session_state["view_mode"] == "knowledge_library":
+    st.title(t["lib_title"])
+    if st.button(t["lib_back"]):
+        st.session_state["view_mode"] = "chat"
+        st.rerun()
+    
+    # 検索クエリの初期値（タグフィルタ等のため）
+    if "lib_search_q" not in st.session_state:
+        st.session_state["lib_search_q"] = ""
         
-        search_q = st.text_input("Search", placeholder=t["lib_search_placeholder"], label_visibility="collapsed")
+    search_q = st.text_input("Search", value=st.session_state["lib_search_q"], placeholder=t["lib_search_placeholder"], label_visibility="collapsed")
+    st.session_state["lib_search_q"] = search_q
+    
+    try:
+        conn = get_connection()
+        results = brain_search(conn, search_q, limit=20) if search_q else brain_search(conn, "", limit=20)
         
-        try:
-            conn = get_connection()
-            results = brain_search(conn, search_q, limit=20) if search_q else brain_search(conn, "", limit=20)
-            
-            if not results:
-                st.info(t["lib_no_results"])
-            else:
-                for r in results:
-                    with st.expander(f"📄 {r['title']} ({r['source']})"):
-                        st.markdown(f"**{t['lib_source']}** `{r['source']}` | **{t['lib_created']}** `{r['created_at']}`")
-                        st.info(r['summary'])
-                        
-                        if st.button("全文を表示 / View Full Content", key=f"view_body_{r['id']}"):
-                            full_body = brain_get_body(conn, r['id'])
-                            st.markdown("---")
-                            st.markdown(full_body)
-            conn.close()
-        except Exception as e:
-            st.error(f"Library error: {e}")
+        if not results:
+            st.info(t["lib_no_results"])
+        else:
+            for r in results:
+                with st.expander(f"📄 {r['title']} ({r['source']})"):
+                    st.markdown(f"**{t['lib_source']}** `{r['source']}` | **{t['lib_created']}** `{r['created_at']}`")
+                    
+                    # タグを表示
+                    tags = r.get("tags", [])
+                    if tags:
+                        tag_str = ""
+                        for tag in tags:
+                            tag_str += f'<span style="background-color: rgba(128, 128, 128, 0.1); border-radius: 4px; padding: 1px 6px; margin-right: 4px; font-size: 12px; border: 1px solid rgba(128, 128, 128, 0.3);">{tag}</span>'
+                        st.markdown(f"**{t['lib_tags']}** {tag_str}", unsafe_allow_html=True)
+                    
+                    st.info(r['summary'])
+                    
+                    col_a, col_b = st.columns(2)
+                    with col_a:
+                        if st.button(f"チャットで深掘り #{r['id']}", key=f"lib_btn_{r['id']}", use_container_width=True):
+                            st.session_state["query"] = r['title']
+                            st.session_state["view_mode"] = "chat"
+                            st.rerun()
+                    with col_b:
+                        if st.button(f"タグで絞り込み", key=f"filter_btn_{r['id']}", use_container_width=True):
+                            if tags:
+                                st.session_state["lib_search_q"] = tags[0]
+                                st.rerun()
+        conn.close()
+    except Exception as e:
+        st.error(f"Library error: {e}")
+# End of knowledge_library block
 
 # 画面下部への自動スクロール用ハック
     st.markdown(
