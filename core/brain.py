@@ -55,10 +55,18 @@ def get_connection(db_path: str = None) -> sqlite3.Connection:
 
 
 def init_db(db_path: str = None) -> sqlite3.Connection:
-    """スキーマを適用してDBを初期化する"""
+    """スキーマを適用してDBを初期化する (冪等性を確保)"""
     conn = get_connection(db_path)
-    with open(SCHEMA_PATH, "r") as f:
-        conn.executescript(f.read())
+    with open(SCHEMA_PATH, "r", encoding="utf-8") as f:
+        schema_sql = f.read()
+    
+    try:
+        # executescript は一括で実行するため、BEGIN/END ブロックも正しく処理できる
+        conn.executescript(schema_sql)
+    except sqlite3.OperationalError as e:
+        # すでに存在する場合等のエラーは無視して継続
+        pass
+    
     conn.commit()
     return conn
 
@@ -74,7 +82,9 @@ def store(conn: sqlite3.Connection,
           tags: list[str] = None,
           source: str = "conversation",
           relevance: float = 1.0,
-          expires_at: str = None) -> int:
+          expires_at: str = None,
+          trend_score: int = 0,
+          impact: str = None) -> int:
     """
     知識を脳に保存する。bodyはgzip圧縮される。
     
@@ -85,13 +95,14 @@ def store(conn: sqlite3.Connection,
     title = _sanitize(title)
     summary = _sanitize(summary)
     body = _sanitize(body)
+    impact = _sanitize(impact) if impact else None
     # 本文をgzip圧縮
     compressed_body = gzip.compress(body.encode("utf-8")) if body else None
     
     cur = conn.execute(
-        """INSERT INTO knowledge (title, summary, body, source, relevance, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?)""",
-        (title, summary, compressed_body, source, relevance, expires_at)
+        """INSERT INTO knowledge (title, summary, body, source, relevance, expires_at, trend_score, impact)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (title, summary, compressed_body, source, relevance, expires_at, trend_score, impact)
     )
     knowledge_id = cur.lastrowid
     
@@ -141,32 +152,113 @@ def get_body(conn: sqlite3.Connection, knowledge_id: int) -> str:
 # 検索
 # ==============================================================================
 
-def search(conn: sqlite3.Connection,
-           query: str,
-           limit: int = 5,
-           tags_filter: list[str] = None) -> list[dict]:
+# 検索時に無視する日本語ストップワード（文末表現・助動詞の断片・副詞等）
+_STOPWORDS = {
+    # 文末・疑問の断片
+    "すか", "ます", "です", "ました", "ません", "でした", "ですか", "ますか",
+    "ください", "ましょう", "でしょう", "だろう", "でしょ", "かな", "だね",
+    "ですね", "かも", "けど", "だけど", "ですが", "ますが",
+    # 指示詞・副詞
+    "これ", "それ", "あれ", "この", "その", "あの", "ここ", "そこ", "あそこ",
+    "どう", "どれ", "どの", "どこ", "いつ", "なぜ", "なに",
+    "とても", "すごく", "もっと", "かなり", "ちょっと", "やはり", "やっぱり",
+    # 動詞の汎用活用断片
+    "ある", "いる", "なる", "する", "できる", "思う", "知る", "見る",
+    "あり", "なり", "して", "した", "され", "させ", "ない", "なく",
+    "れる", "られ", "せる",
+    "教えて", "知りたい",
+    # 接続・形式名詞
+    "こと", "もの", "ため", "ところ", "わけ", "はず", "つもり", "よう",
+    "そう", "みたい", "らしい", "っぽい",
+    "しかし", "ただし", "また", "および", "ならびに", "つまり", "すなわち",
+    "だから", "そして", "それから", "ところが", "けれども",
+    # 形容詞の汎用形
+    "ない", "よい", "いい", "ほしい", "たい",
+    # 英語のストップワード(小文字)
+    "the", "is", "are", "was", "were", "be", "been", "being",
+    "have", "has", "had", "do", "does", "did",
+    "and", "but", "or", "not", "no", "so", "if", "it",
+    "what", "how", "why", "when", "where", "who", "which",
+    "this", "that", "these", "those", "an",
+    "in", "on", "at", "to", "for", "of", "by", "as", "with", "from",
+    "about", "into", "through", "during", "before", "after",
+}
+
+def _tokenize_query(query: str) -> list[str]:
     """
-    知識を検索する。LIKE検索を主戦略とする（FTS5は日本語トークン化非対応のため）。
-    タグフィルタが指定された場合はAND条件で絞り込む。
+    検索クエリをトークンに分割する。
+    助詞で分割 → ストップワード除去 → 重複除去 → 3文字未満の日本語断片除去。
+    長文が渡された場合は先頭500文字のみ使用（regex式ツリー限界回避）。
     """
-    # クエリをトークンに分割（日本語の助詞でも分割）
+    # 長文保護: 検索用トークン化には先頭部分だけで十分
+    query = query[:500]
+    # 空白・句読点でまず大分割
     tokens = re.split(r'[\s、。,.\-/]+', query)
     # 日本語の助詞・接続詞でさらに分割
     expanded = []
     for t in tokens:
-        parts = re.split(r'(について|から|まで|として|に対して|にとって|のため|による|を|が|は|の|に|で|と|も|へ|より)', t)
+        parts = re.split(
+            r'(について|から|まで|として|に対して|にとって|のため|による|を|が|は|の|に|で|と|も|へ|より)',
+            t
+        )
         expanded.extend(parts)
     # ASCII/数字の連続部分を独立トークンとして抽出
     ascii_tokens = re.findall(r'[A-Za-z0-9]{2,}', query)
     expanded.extend(ascii_tokens)
-    # 重複除去・2文字未満除外
+    
+    # 重複除去・フィルタリング
     seen = set()
-    tokens = []
+    result = []
     for t in expanded:
         t = t.strip()
-        if len(t) >= 2 and t not in seen:
-            seen.add(t)
-            tokens.append(t)
+        if not t or t in seen:
+            continue
+        # ストップワードチェック（完全一致）
+        if t.lower() in _STOPWORDS or t in _STOPWORDS:
+            continue
+        # 日本語の場合は3文字以上を要求（助詞断片を排除）
+        # ASCII(英数字)はそのまま2文字以上でOK
+        is_ascii = bool(re.match(r'^[A-Za-z0-9]+$', t))
+        min_len = 2 if is_ascii else 3
+        if len(t) < min_len:
+            continue
+        seen.add(t)
+        result.append(t)
+    
+    return result
+
+
+def _score_match(title: str, summary: str, tokens: list[str]) -> int:
+    """
+    知識のtitle/summaryに対してマッチしたトークン数をカウントする。
+    titleにマッチした場合はボーナス(2倍)を付与する。
+    """
+    score = 0
+    text_lower = f"{title} {summary}".lower()
+    title_lower = title.lower()
+    for tok in tokens:
+        tok_lower = tok.lower()
+        if tok_lower in title_lower:
+            score += 2  # titleヒットは高配点
+        elif tok_lower in text_lower:
+            score += 1
+    return score
+
+
+def search(conn: sqlite3.Connection,
+           query: str,
+           limit: int = 5,
+           tags_filter: list[str] = None,
+           min_match_ratio: float = 0.0) -> list[dict]:
+    """
+    知識を検索する。LIKE検索を主戦略とする（FTS5は日本語トークン化非対応のため）。
+    タグフィルタが指定された場合はAND条件で絞り込む。
+    
+    Args:
+        min_match_ratio: 0.0〜1.0。マッチしたトークンの割合がこの閾値未満の結果を除外する。
+                         get_context_for() からは0.3程度で呼ばれ、UI知識ライブラリからは0.0で呼ばれる。
+    """
+    tokens = _tokenize_query(query)
     
     if not tokens:
         # トークンがない場合は最新のものを返す
@@ -175,7 +267,18 @@ def search(conn: sqlite3.Connection,
                FROM knowledge ORDER BY updated_at DESC LIMIT ?""",
             (limit,)
         ).fetchall()
-        return [dict(r) for r in rows]
+        
+        results = []
+        for r in rows:
+            d = dict(r)
+            tag_rows = conn.execute(
+                "SELECT t.name FROM tags t JOIN knowledge_tags kt ON kt.tag_id = t.id WHERE kt.knowledge_id = ?",
+                (r["id"],)
+            ).fetchall()
+            d["tags"] = [tr["name"] for tr in tag_rows]
+            d["_match_score"] = 0
+            results.append(d)
+        return results
     
     # LIKE検索: 各トークンがtitleまたはsummaryに含まれるか（OR結合）
     like_clauses = " OR ".join(
@@ -184,6 +287,8 @@ def search(conn: sqlite3.Connection,
     like_params = []
     for t in tokens:
         like_params.extend([f"%{t}%", f"%{t}%"])
+    
+    fetch_limit = limit * 3  # スコアリングで絞り込むため多めに取得
     
     if tags_filter:
         placeholders = ",".join("?" for _ in tags_filter)
@@ -196,7 +301,7 @@ def search(conn: sqlite3.Connection,
                   AND t.name IN ({placeholders})
                 ORDER BY k.relevance DESC, k.updated_at DESC
                 LIMIT ?""",
-            (*like_params, *tags_filter, limit)
+            (*like_params, *tags_filter, fetch_limit)
         ).fetchall()
     else:
         rows = conn.execute(
@@ -205,10 +310,36 @@ def search(conn: sqlite3.Connection,
                 WHERE {like_clauses}
                 ORDER BY relevance DESC, updated_at DESC
                 LIMIT ?""",
-            (*like_params, limit)
+            (*like_params, fetch_limit)
         ).fetchall()
     
-    return [dict(r) for r in rows]
+    # マッチスコアを計算してフィルタリング・ソート
+    scored_results = []
+    for r in rows:
+        d = dict(r)
+        tag_rows = conn.execute(
+            "SELECT t.name FROM tags t JOIN knowledge_tags kt ON kt.tag_id = t.id WHERE kt.knowledge_id = ?",
+            (r["id"],)
+        ).fetchall()
+        d["tags"] = [tr["name"] for tr in tag_rows]
+        
+        score = _score_match(d["title"], d["summary"], tokens)
+        d["_match_score"] = score
+        
+        # min_match_ratio による足切り
+        # score は titleヒット=2, summaryヒット=1 なので、
+        # トークン数に対する割合で判定（titleボーナスを考慮して tokens数で割る）
+        if len(tokens) > 0 and min_match_ratio > 0:
+            ratio = score / len(tokens)
+            if ratio < min_match_ratio:
+                continue
+        
+        scored_results.append(d)
+    
+    # マッチスコア降順 → relevance降順 → 更新日降順 でソート
+    scored_results.sort(key=lambda x: (x["_match_score"], x.get("relevance", 0)), reverse=True)
+    
+    return scored_results[:limit]
 
 
 def get_context_for(query: str, db_path: str = None, limit: int = 5) -> str:
@@ -216,13 +347,15 @@ def get_context_for(query: str, db_path: str = None, limit: int = 5) -> str:
     オーケストレーターが呼ぶメイン関数。
     クエリに関連する知識を検索し、500字以内のサマリー文字列を返す。
     該当する知識のアクセスログも記録する。
+    
+    min_match_ratio=0.3 により、マッチトークンが少なすぎる（無関係な）知識は除外される。
     """
     conn = get_connection(db_path)
     try:
-        results = search(conn, query, limit=limit)
+        results = search(conn, query, limit=limit, min_match_ratio=0.3)
         
         if not results:
-            return "関連する過去の文脈は見つかりませんでした。"
+            return NO_KNOWLEDGE_MSG
         
         # アクセスログを記録
         for r in results:
@@ -440,6 +573,19 @@ def get_brain_stats(conn: sqlite3.Connection) -> dict:
         stats = {}
         
     return stats
+
+def get_top_tags(conn: sqlite3.Connection, limit: int = 20) -> list[dict]:
+    """頻出タグ一覧を取得する"""
+    rows = conn.execute(
+        """SELECT t.name, COUNT(kt.tag_id) as cnt
+           FROM tags t
+           JOIN knowledge_tags kt ON t.id = kt.tag_id
+           GROUP BY t.id
+           ORDER BY cnt DESC
+           LIMIT ?""",
+        (limit,)
+    ).fetchall()
+    return [{"name": r["name"], "count": r["cnt"]} for r in rows]
 
 # ==============================================================================
 # 知識の淘汰

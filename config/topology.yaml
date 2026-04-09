@@ -24,8 +24,9 @@ nodes:
   - id: planning_agent
     role: "Planning"
     prompt_path: "/app/agents/planning/IDENTITY.md"
-    subscriptions:
-      - "sato/pipeline/reasoning/context"
+    layer: "core"
+    components:
+      - "sato-openclaw-core (sipeed/openclaw:latest)"
       - "sato/pipeline/reasoning/facts"
       - "sato/pipeline/patrol/context"
       - "sato/pipeline/patrol/news"

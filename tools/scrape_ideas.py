@@ -17,6 +17,23 @@ from orchestrator import call_agent, CostTracker
 from brain import get_connection, store
 from crawler_status import update_status, remove_status
 
+# ==============================================================================
+# ログ出力のタイムスタンプ自動付与
+# ==============================================================================
+import builtins
+_orig_print = builtins.print
+
+def ts_print(*args, **kwargs):
+    textval = " ".join(str(a) for a in args)
+    if "時刻:" in textval or textval.startswith("[20") or textval.startswith("\n") or not textval.strip():
+        _orig_print(*args, **kwargs)
+    else:
+        ts = datetime.now().strftime("[%H:%M:%S]")
+        kwargs["flush"] = True
+        _orig_print(f"{ts}", *args, **kwargs)
+
+builtins.print = ts_print
+
 def main():
     if len(sys.argv) < 2:
         print("Usage: python3 tools/scrape_ideas.py <URL>")
@@ -116,29 +133,26 @@ def main():
         print(f"【手動 / MANUAL】 📖 [STEP 2] 自律ブラウジングによる詳細解析中: {t_url}", flush=True)
             
         eval_prompt = f"""
-あなたは佐藤デジタルクローン組織の思考コアです。
-必ず「browser」ツールを使って、以下のWebページ URL にアクセスし、サイトのテキストデータや内容を読み取ってください。
-読み取った内容から、個人開発やVibe Coding（AI支援コーディング）のインスピレーションになりそうな「ソフトウェア／Webサービス」または「製品アイデア」を抽出し評価してください。
+あなたは自律型リサーチエージェントです。以下の自律学習ループを実行してください。
 
-出力は以下のフォーマットに厳密に従ってください。
+1. **情報収集**: `browser` ツールを利用して、以下のURLを精読してください。
+   対象URL: {t_url}
+   
+2. **自己反省と関心の確認**: ファイル操作ツール（`fs_read` や `read_file`等）を使って `/app/data/INTEREST_TAGS.md` を読み込み、現在のあなたの「関心ベクトル（Weight）」を確認してください。
 
-フォーマット:
-【サービス名】: [サービス名]
-【カテゴリ】: [業種やカテゴリ。例: HR, CRM, 医療, 予約システム などシンプルに1単語程度で]
-【URL】: [{t_url}]
-【評価星数】: [有望かどうかを★1〜★5で評価。例: ★★★☆☆]
-【サマリー】: [どんなサービスか、なぜ日本市場や特定ニッチで需要があるのかを簡潔に]
-【VibeCoding適性】: [【A】比較的容易, 【B】中規模, 【C】難しい のいずれか]
-【詳細な実装アイデア】: 
-[このアプリを実際にVibe Codingで一人で作るとしたら、どのような機能が必要か、どの部分が（AIを活用すれば）簡単に作れそうか、収益化やユーザー獲得のポイントは何かなど、開発者目線での『詳細な企画・要約』を3〜5段落程度の丁寧な文章で記述してください。不要な出力は避けてください。]
+3. **知識の統合と進化**:
+   - 記事の内容が既存の関心と結びつく場合、そこから得られた新しい「深掘りポイント（ベクトル）」を見つけ出してください。
+   - もし全く新しい重要な概念や技術を見つけた場合は、新しいタグとして定義してください。
+   - **必ずファイル書き込みツール（`fs_write` や `fs_edit`、またはファイルの置換機能）を使用して、`/app/data/INTEREST_TAGS.md` を直接上書き・更新してください。このステップは絶対に省略しないでください。**
 
-抽出元ページURL: {t_url}
+4. **最終報告**:
+   `/app/data/INTEREST_TAGS.md` の更新が完了したら、今回どのような新しい知識を得て、どのように関心パラメーターを更新したかの「簡潔なサマリー（Markdown形式）」を最終回答として出力してください。
 """
-        response = call_agent("planning", eval_prompt, tracker, ai_engine=ai_engine, tools=["browser", "web_search"])
+        response = call_agent("planning", eval_prompt, tracker, ai_engine=ai_engine, tools=["browser", "web_search", "read", "write", "edit"])
         
-        # 応答をパースしてDBに保存
+        # 応答をパースしてDBに保存（ここでは詳細なパースは行わず、エージェントのサマリーをストックするだけにする）
         srv = response.strip()
-        if not srv or not re.search(r'【サービス名】[:：]', srv):
+        if not srv or "エラー" in srv:
             print("   ⚠️ 有効なフォーマットで回答が得られませんでした。スキップします。")
             
             update_status(
@@ -154,37 +168,23 @@ def main():
             continue
             
         try:
-            # 正規表現による柔軟な抽出
-            def extract_field(field_name, text):
-                pattern = rf'【{field_name}】[:：]\s*(.*?)(?:\n【|$)'
-                match = re.search(pattern, text, re.DOTALL)
-                return match.group(1).strip() if match else None
-
-            name = extract_field("サービス名", srv)
-            cat = extract_field("カテゴリ", srv)
-            summary = extract_field("サマリー", srv)
+            # エージェントが返したサマリーをそのまま保存
+            name = f"自動パトロール報告 ({datetime.now().strftime('%m/%d')})"
+            cat = "自動リサーチ"
+            summary = srv[:300]
             
-            if not name:
-                try:
-                    name = srv.split("【サービス名】:")[1].split("\n")[0].strip()
-                except:
-                    name = "不明なサービス"
-
-            if not cat: cat = "未分類"
-            if not summary: summary = "説明なし"
-            
-            tags = ["biz_idea", f"category:{cat}"]
+            tags = ["patrol_research", "autonomous_learning"]
             
             store(
                 conn,
-                title=f"💡 有望サービス: {name}",
-                summary=summary[:300],
+                title=f"🧠 自己学習ログ: {base_url[:30]}...",
+                summary=summary,
                 body=srv,
                 tags=tags,
                 source="scrape_ideas_deep",
                 relevance=1.0
             )
-            print(f"【手動 / MANUAL】    ✅ 保存完了: {name} (カテゴリ: {cat})", flush=True)
+            print(f"【手動 / MANUAL】    ✅ 学習ログ保存完了", flush=True)
             stored_count += 1
             for tag in tags:
                 if tag not in collected_tags:

@@ -11,6 +11,8 @@ CREATE TABLE IF NOT EXISTS knowledge (
     body        BLOB,
     source      TEXT DEFAULT 'conversation',
     relevance   REAL DEFAULT 1.0,
+    trend_score INTEGER DEFAULT 0,
+    impact      TEXT,
     created_at  TEXT DEFAULT (datetime('now', 'localtime')),
     updated_at  TEXT DEFAULT (datetime('now', 'localtime')),
     expires_at  TEXT

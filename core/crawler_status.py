@@ -1,8 +1,20 @@
 import json
 import os
-import fcntl
+import time
 from datetime import datetime
 from typing import Dict, Any
+
+# Cross-platform file locking
+try:
+    import fcntl
+    HAS_FCNTL = True
+except ImportError:
+    HAS_FCNTL = False
+    try:
+        import msvcrt
+        HAS_MSVCRT = True
+    except ImportError:
+        HAS_MSVCRT = False
 
 _DIR = os.path.dirname(os.path.abspath(__file__))
 STATUS_FILE = os.path.join(_DIR, '..', 'data', 'crawler_status.json')
@@ -13,24 +25,40 @@ def _ensure_file():
         with open(STATUS_FILE, 'w', encoding='utf-8') as f:
             json.dump({}, f)
 
-def update_status(job_id: str, crawler_type: str, site: str, total: int, crawled: int, data_bytes: int, tags: Any, status: str = "running"):
+def _lock(f, exclusive=True):
+    if HAS_FCNTL:
+        lock_type = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fcntl.flock(f.fileno(), lock_type)
+    elif HAS_MSVCRT:
+        # msvcrt locking is positional, lock the first byte
+        # It's also blocking or non-blocking. default to blocking.
+        position = 0
+        while True:
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+                break
+            except (IOError, OSError):
+                time.sleep(0.1)
+
+def _unlock(f):
+    if HAS_FCNTL:
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    elif HAS_MSVCRT:
+        try:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        except (IOError, OSError):
+            pass
+
+def update_status(job_id: str, crawler_type: str, site: str, total: int, crawled: int, data_bytes: int, tags: Any, status: str = "running", recent_finding: str = None):
     """
     クローラーの進捗を更新します。
-    job_id: クローラーの一意なID
-    crawler_type: "patrol" または "scrape_ideas"
-    site: 対象サイト名やトピック
-    total: 全件数 (-1 等で不明を示す)
-    crawled: クロール済みの件数
-    data_bytes: 保存したデータ量 (バイト)
-    tags: 取得したタグのリスト(list[str])または数(int)
-    status: "running", "completed", "error" など
     """
     _ensure_file()
     
     try:
         with open(STATUS_FILE, 'r+', encoding='utf-8') as f:
-            # ファイルロックを取得
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            _lock(f, exclusive=True)
             try:
                 data = json.load(f)
             except json.JSONDecodeError:
@@ -38,6 +66,13 @@ def update_status(job_id: str, crawler_type: str, site: str, total: int, crawled
             
             tags_count = tags if isinstance(tags, int) else len(tags)
             tag_list = tags if isinstance(tags, list) else []
+            
+            # 既存のデータを取得
+            job_data = data.get(job_id, {})
+            recent_findings = job_data.get("recent_findings", [])
+            if recent_finding:
+                recent_findings.insert(0, recent_finding)
+                recent_findings = recent_findings[:5] # 最新5件保持
             
             data[job_id] = {
                 "type": crawler_type,
@@ -47,6 +82,7 @@ def update_status(job_id: str, crawler_type: str, site: str, total: int, crawled
                 "data_bytes": data_bytes,
                 "tags_count": tags_count,
                 "tag_list": tag_list,
+                "recent_findings": recent_findings,
                 "status": status,
                 "last_updated": datetime.now().isoformat()
             }
@@ -70,8 +106,7 @@ def update_status(job_id: str, crawler_type: str, site: str, total: int, crawled
             f.truncate()
             json.dump(data, f, ensure_ascii=False, indent=2)
             
-            # ロック解放
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            _unlock(f)
     except Exception as e:
         print(f"Failed to update crawler status: {e}")
 
@@ -80,13 +115,12 @@ def get_all_status() -> Dict[str, Any]:
     _ensure_file()
     try:
         with open(STATUS_FILE, 'r', encoding='utf-8') as f:
-            # 読み込みの共有ロック
-            fcntl.flock(f.fileno(), fcntl.LOCK_SH)
+            _lock(f, exclusive=False)
             try:
                 data = json.load(f)
             except json.JSONDecodeError:
                 data = {}
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            _unlock(f)
             return data
     except Exception:
         return {}
@@ -96,7 +130,7 @@ def remove_status(job_id: str):
     _ensure_file()
     try:
         with open(STATUS_FILE, 'r+', encoding='utf-8') as f:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            _lock(f, exclusive=True)
             try:
                 data = json.load(f)
             except json.JSONDecodeError:
@@ -108,6 +142,6 @@ def remove_status(job_id: str):
                 f.truncate()
                 json.dump(data, f, ensure_ascii=False, indent=2)
             
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            _unlock(f)
     except Exception:
         pass

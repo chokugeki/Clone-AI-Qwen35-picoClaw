@@ -14,10 +14,14 @@ services:
       - ./infrastructure/mosquitto/log:/mosquitto/log
     restart: always
 
-  # --- 2. PicoClaw Core: 組織の知能（エージェント群） ---
-  picoclaw-core:
-    image: sipeed/picoclaw:latest
-    container_name: sato-picoclaw-core
+  # --- 2. OpenClaw Core: 組織の知能（エージェント群） ---
+  openclaw-core:
+    build:
+      context: .
+      dockerfile: infrastructure/Dockerfile.openclaw
+    container_name: sato-openclaw-core
+    ports:
+      - "18789:18789"
     depends_on:
       - mqtt-broker
     env_file:
@@ -28,11 +32,11 @@ services:
       - ./data:/app/data
       # 必須: glm-4.7エラーを回避するため、entrypointスクリプトでconfig.jsonを生成します
       # APIキーを起動時に置換するためのスクリプト
-      - ./infrastructure/picoclaw_entrypoint.sh:/entrypoint.sh
+      - ./infrastructure/openclaw_entrypoint.sh:/entrypoint.sh
     # 修正: "agent" から "gateway" に変更し、組織モードで起動
-    # UIはdocker exec経由で `picoclaw agent` を呼び出すため、コンテナは常駐モードで稼動
+    # UIはdocker exec経由で `openclaw agent` を呼び出すため、コンテナは常駐モードで稼動
     entrypoint: [ "/entrypoint.sh" ]
-    command: [ "tail", "-f", "/dev/null" ]
+    command: [ "openclaw", "gateway", "--port", "18789" ]
     restart: always
 
   # --- 3. Gateway Bridge: Telegram接続用インターフェース ---
@@ -43,4 +47,16 @@ services:
       - mqtt-broker
     env_file:
       - ./config/global.env
+    restart: always
+
+  # --- 4. BitNet Server: 1-bit LLM 高速CPU推論エンジン (実験的) ---
+  bitnet-server:
+    image: grctest/fastapi_bitnet:latest
+    container_name: sato-bitnet-server
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data/bitnet_models:/app/models
+    # 直接 llama-server を起動して OpenAI 互換 API を提供 (--n-gpu-layers 0 で CPU 強制)
+    command: [ "/code/build/bin/llama-server", "-m", "/code/models/BitNet-b1.58-2B-4T/ggml-model-i2_s.gguf", "--host", "0.0.0.0", "--port", "8080", "-c", "2048", "-t", "4", "--n-gpu-layers", "0" ]
     restart: always

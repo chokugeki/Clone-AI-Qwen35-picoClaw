@@ -5,8 +5,8 @@ import subprocess
 from datetime import datetime
 
 # Version and Release Date
-VERSION = "v1.3.1"
-RELEASE_DATE = "2024-03-07"
+VERSION = "v3.0.0"
+RELEASE_DATE = "2026-04-05"
 
 # sys.path に core や tools へのパスを追加
 _DIR = os.path.dirname(os.path.abspath(__file__))
@@ -17,12 +17,15 @@ import orchestrator
 import importlib
 importlib.reload(orchestrator)
 from orchestrator import run as orchestrator_run, CONTAINER_NAME
-from brain import get_connection, get_brain_stats, search as brain_search, get_body as brain_get_body, get_top_tags
+from brain import get_connection, get_brain_stats, search as brain_search, get_body as brain_get_body, get_top_tags, init_db as brain_init_db
 from crawler_status import get_all_status
 
 # スレッド保存DBのインポート
 import thread_db
 thread_db.init_db()
+
+# 長期記憶DB(brain)の初期化
+brain_init_db()
 
 st.set_page_config(
     page_title="Sato Digital Clone",
@@ -35,50 +38,92 @@ st.set_page_config(
 # ----------------------------------------------------------------------
 st.markdown("""
     <style>
-    /* .main への背景色固定を解除し、テーマに委ねる */
+    @import url('https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600&display=swap');
+
+    html, body, [data-testid="stAppViewContainer"] {
+        font-family: 'Outfit', sans-serif;
+    }
+
+    /* タイトルの適正化 */
+    h1 {
+        font-size: 1.8rem !important;
+        font-weight: 600 !important;
+        margin-bottom: 0.5rem !important;
+    }
+    h2 {
+        font-size: 1.4rem !important;
+        font-weight: 600 !important;
+        margin-bottom: 0.8rem !important;
+    }
+    
+    /* カードのスタイル洗練 */
+    .discovery-card {
+        background: rgba(255, 255, 255, 0.02);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 10px;
+        padding: 16px;
+        margin-bottom: 12px;
+        transition: all 0.3s ease;
+    }
+    .discovery-card h3 {
+        font-size: 1.1rem !important;
+        margin: 0 0 8px 0 !important;
+        color: #efefef !important;
+    }
+    
+    .discovery-card:hover {
+        background: rgba(255, 255, 255, 0.04);
+        border-color: rgba(255, 75, 75, 0.2);
+    }
+    
+    .metric-badge {
+        display: inline-block;
+        padding: 1px 6px;
+        border-radius: 4px;
+        font-size: 10px;
+        font-weight: 600;
+        text-transform: uppercase;
+        margin-right: 6px;
+    }
+    .badge-hot { background: rgba(255, 75, 75, 0.2); color: #ff4b4b; border: 1px solid #ff4b4b; }
+    .badge-new { background: rgba(0, 255, 127, 0.1); color: #00ff7f; border: 1px solid #00ff7f; }
+    .badge-intel { background: rgba(30, 144, 255, 0.1); color: #1e90ff; border: 1px solid #1e90ff; }
+
     .stButton>button {
         border-radius: 8px;
         font-weight: 600;
         transition: all 0.2s ease;
+        text-transform: none;
     }
     .stButton>button:hover {
         border-color: #ff4b4b !important;
         color: #ff4b4b !important;
         transform: translateY(-1px);
     }
-    .stTextInput>div>div>input {
-        border-radius: 8px;
-    }
-    /* スクロールバーのカスタマイズ（透過度を利用して背景に馴染ませる） */
-    ::-webkit-scrollbar {
-        width: 8px;
-    }
-    ::-webkit-scrollbar-track {
-        background: transparent;
-    }
-    ::-webkit-scrollbar-thumb {
-        background: rgba(128, 128, 128, 0.3);
-        border-radius: 4px;
-    }
-    ::-webkit-scrollbar-thumb:hover {
-        background: rgba(128, 128, 128, 0.5);
-    }
-    /* サイドバーの背景固定を解除 */
+    
+    /* スクロールバーのカスタマイズ */
+    ::-webkit-scrollbar { width: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.2); border-radius: 3px; }
+
+    /* サイドバーの洗練 */
     section[data-testid="stSidebar"] {
-        border-right: 1px solid rgba(128, 128, 128, 0.1);
+        border-right: 1px solid rgba(255, 255, 255, 0.05);
     }
-    /* プレミアム感のためのアクセント */
-    [data-testid="stExpander"] {
-        border-radius: 10px;
-        overflow: hidden;
+    
+    /* タブのスタイル */
+    .stTabs [data-baseweb="tab-list"] {
+        gap: 20px;
     }
-    /* スライダーの色を控えめに調整 */
-    div[data-testid="stSlider"] > div > div > div > div {
-        background-color: #6c757d !important;
+    .stTabs [data-baseweb="tab"] {
+        height: 40px;
+        white-space: pre-wrap;
+        background-color: transparent;
+        border-radius: 4px;
+        color: #888;
     }
-    div[data-testid="stSlider"] [data-testid="stThumb"] {
-        border-color: #6c757d !important;
-        background-color: #f8f9fa !important;
+    .stTabs [aria-selected="true"] {
+        color: #ff4b4b !important;
     }
     </style>
 """, unsafe_allow_html=True)
@@ -311,9 +356,13 @@ with st.sidebar:
             if uploaded_file is None:
                 return None
             try:
+                uploaded_file.seek(0)
                 img = PIL.Image.open(uploaded_file)
+                # RGBA等のモードがあれば変換
+                if img.mode in ('RGBA', 'P'):
+                    img = img.convert('RGBA')
                 # Resize to common avatar size for performance
-                img.thumbnail((256, 256))
+                img.thumbnail((256, 256), PIL.Image.Resampling.LANCZOS)
                 
                 avatars_dir = os.path.join(_DIR, "..", "data", "avatars")
                 os.makedirs(avatars_dir, exist_ok=True)
@@ -330,6 +379,21 @@ with st.sidebar:
                 st.error(f"Failed to process image: {e}")
                 return None
         
+        def on_c_avatar_upload():
+            if st.session_state.get("c_avatar_upload"):
+                saved = save_uploaded_avatar(st.session_state["c_avatar_upload"], "clone")
+                if saved:
+                    st.session_state["clone_avatar"] = saved
+                    # すぐに設定を永続化
+                    save_settings(_get_all_settings())
+
+        def on_u_avatar_upload():
+            if st.session_state.get("u_avatar_upload"):
+                saved = save_uploaded_avatar(st.session_state["u_avatar_upload"], "user")
+                if saved:
+                    st.session_state["user_avatar"] = saved
+                    save_settings(_get_all_settings())
+                    
         col1, col2 = st.columns(2)
         with col1:
             st.markdown("#### Clone Avatar")
@@ -337,13 +401,12 @@ with st.sidebar:
                 st.image(st.session_state["clone_avatar"], width=80)
                 if st.button("クリア / Clear", key="clear_c_avatar"):
                     st.session_state["clone_avatar"] = None
+                    save_settings(_get_all_settings())
                     st.rerun()
             else:
                 st.info("Default / デフォルト (🤖)")
             
-            c_avatar_upload = st.file_uploader("Upload Clone Avatar", type=["png", "jpg", "jpeg"], key="c_avatar_upload", label_visibility="collapsed")
-            if c_avatar_upload:
-                st.session_state["new_clone_avatar"] = c_avatar_upload
+            st.file_uploader("Upload Clone Avatar", type=["png", "jpg", "jpeg"], key="c_avatar_upload", label_visibility="collapsed", on_change=on_c_avatar_upload)
                 
         with col2:
             st.markdown("#### User Avatar")
@@ -351,13 +414,12 @@ with st.sidebar:
                 st.image(st.session_state["user_avatar"], width=80)
                 if st.button("クリア / Clear", key="clear_u_avatar"):
                     st.session_state["user_avatar"] = None
+                    save_settings(_get_all_settings())
                     st.rerun()
             else:
                 st.info("Default / デフォルト (🧑)")
                 
-            u_avatar_upload = st.file_uploader("Upload User Avatar", type=["png", "jpg", "jpeg"], key="u_avatar_upload", label_visibility="collapsed")
-            if u_avatar_upload:
-                st.session_state["new_user_avatar"] = u_avatar_upload
+            st.file_uploader("Upload User Avatar", type=["png", "jpg", "jpeg"], key="u_avatar_upload", label_visibility="collapsed", on_change=on_u_avatar_upload)
         
         st.markdown("---")
         st.markdown("### 🚓 パトロール設定 / Patrol Settings")
@@ -414,19 +476,6 @@ with st.sidebar:
         )
         
         if st.button("適用 / Apply", use_container_width=True):
-            # Update avatars if new ones were uploaded
-            if "new_clone_avatar" in st.session_state:
-                saved_path = save_uploaded_avatar(st.session_state["new_clone_avatar"], "clone")
-                if saved_path:
-                    st.session_state["clone_avatar"] = saved_path
-                del st.session_state["new_clone_avatar"]
-                
-            if "new_user_avatar" in st.session_state:
-                saved_path = save_uploaded_avatar(st.session_state["new_user_avatar"], "user")
-                if saved_path:
-                    st.session_state["user_avatar"] = saved_path
-                del st.session_state["new_user_avatar"]
-            
             # patrol_sites.txt を保存
             try:
                 with open(PATROL_SITES_FILE, "w", encoding="utf-8") as f:
@@ -456,10 +505,23 @@ with st.sidebar:
         st.rerun()
 
     st.markdown("🧠 **AI Engine**")
+    engine_options = [
+        "Gemini 2.5 Flash", 
+        "Gemini 2.5 Pro", 
+        "Local Qwen3.5 (4B)", 
+        "Local Gemma 4 (E2B)", 
+        "Local Gemma 4 (E4B)"
+    ]
+    current_engine = st.session_state.get("ai_engine", "Gemini 2.5 Flash")
+    if current_engine not in engine_options:
+        # 古い設定 (BitNetなど) が残っていればデフォルトに戻す
+        current_engine = "Local Gemma 4 (E2B)" if "gemma" in current_engine.lower() else "Gemini 2.5 Flash"
+        st.session_state["ai_engine"] = current_engine
+
     selected_engine = st.selectbox(
         "AI Engine",
-        ["Gemini 2.5 Flash", "Local Qwen3.5 (4B)", "BitNet b1.58 (CPU)"],
-        index=0 if st.session_state.get("ai_engine", "Gemini 2.5 Flash") == "Gemini 2.5 Flash" else (1 if "Qwen" in st.session_state.get("ai_engine", "") else 2),
+        engine_options,
+        index=engine_options.index(current_engine),
         label_visibility="collapsed"
     )
     
@@ -536,6 +598,50 @@ with st.sidebar:
         conn.close()
     except Exception as e:
         st.error(f"Brain status error: {e}")
+
+    compact_divider()
+    
+    # 3. ログビューアー
+    sidebar_title("🤖 AI Activity Log")
+    
+    log_file = os.path.abspath(os.path.join(_DIR, "..", "data", "logs", "app_activity.log"))
+    if os.path.exists(log_file):
+        try:
+            with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+                # 最後の15000バイト（約150行分）を表示
+                f.seek(0, 2)
+                size = f.tell()
+                f.seek(max(0, size - 15000))
+                last_logs = f.read()
+                
+                lines = last_logs.splitlines()
+                if size > 15000 and len(lines) > 1:
+                    lines = lines[1:] # 最初の不完全な行を捨てる
+                
+                # AIのアクションプロセス（タイムスタンプ付き、エージェントコール、コスト情報等）のみを抽出
+                clean_lines = []
+                for line in lines:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    # トレースバックや不要ログを除外するルール
+                    if line.startswith("[2") or line.startswith("【") or line.startswith("---") or \
+                       line.startswith("🧠") or line.startswith("📊") or line.startswith("└") or line.startswith("💡"):
+                        clean_lines.append(line)
+                
+                # 最新が上に来るように逆順
+                clean_lines.reverse()
+                display_text = "\n".join(clean_lines[:25]) # 画面UI領域の都合で最新25件
+                if not display_text:
+                    display_text = "AIの活動待機中..."
+                st.code(display_text, language="text")
+        except Exception as e:
+            st.caption(f"Log read error: {e}")
+    else:
+        st.caption("No log file found.")
+    
+    if st.button(t.get("log_refresh", "Refresh Log"), use_container_width=True):
+        st.rerun()
 
     compact_divider()
 
@@ -665,36 +771,6 @@ with st.sidebar:
     compact_divider()
     st.caption(f"🚀 Version: {VERSION}")
     st.caption(f"📅 Released: {RELEASE_DATE}")
-    
-    # 3. ログビューアー (サイドバー最下部付近)
-    compact_divider()
-    sidebar_title(t["log_viewer_title"])
-    
-    log_file = os.path.abspath(os.path.join(_DIR, "..", "data", "logs", "app_activity.log"))
-    if os.path.exists(log_file):
-        try:
-            with open(log_file, "r", encoding="utf-8", errors="replace") as f:
-                # 最後の10000バイト（約100行分）を表示
-                f.seek(0, 2)
-                size = f.tell()
-                f.seek(max(0, size - 10000))
-                last_logs = f.read()
-                # 文頭が切れている可能性があるので調整して逆順に
-                lines = last_logs.splitlines()
-                if size > 10000 and len(lines) > 1:
-                    lines = lines[1:] # 最初の不完全な行を捨てる
-                
-                # 新しい順に入れ替え
-                lines.reverse()
-                display_text = "\n".join(lines)
-                st.code(display_text, language="text")
-        except Exception as e:
-            st.caption(f"Log read error: {e}")
-    else:
-        st.caption("No log file found.")
-    
-    if st.button(t.get("log_refresh", "Refresh Log"), use_container_width=True):
-        st.rerun()
 
 # ----------------------------------------------------------------------
 # セッション状態の初期化
@@ -772,67 +848,171 @@ if st.session_state["view_mode"] == "thread_list":
 
 elif st.session_state["view_mode"] == "chat":
     # ----------------------------------------------------------------------
-    # メインチャット画面
+    # メイン画面（タブ構造）
     # ----------------------------------------------------------------------
     st.title(t["title"].format(st.session_state["clone_name"]))
-
-    # これまでの会話履歴を表示
-    for msg in st.session_state.messages:
-        avatar = st.session_state["clone_avatar"] if msg["role"] == "assistant" else st.session_state["user_avatar"]
+    
+    # トピックからのディープリサーチ待機アクション (タブの外に出して常に最上部に表示)
+    pending = st.session_state.get("pending_research")
+    if pending:
+        import re
+        pr_title = pending.get("title", "") if isinstance(pending, dict) else pending
+        pr_summary = pending.get("summary", "") if isinstance(pending, dict) else ""
         
-        with st.chat_message(msg["role"], avatar=avatar):
-            if msg["content"] == "HELLO_MSG_PLACEHOLDER":
-                st.markdown(t["hello_msg"].format(st.session_state["clone_name"]))
+        with st.status(f"🚀 「{pr_title}」のDeepResearch準備完了", expanded=True):
+            st.write(f"このトピックについて詳細な調査を開始しますか？")
+            col_a, col_b = st.columns([1, 1])
+            with col_a:
+                if st.button("▶️ 調査を実行", use_container_width=True, type="primary"):
+                    # タグ抽出
+                    tags_match = re.search(r'\*{0,2}タグ\*{0,2}[:：]\s*(.*?)(?:\n|$)', pr_summary)
+                    tags_str = tags_match.group(1) if tags_match else ""
+                    
+                    if tags_str:
+                        st.session_state["force_prompt"] = f"Agent-Reachを使って、以下のキーワードについて徹底的にディープリサーチして詳細を教えてください。\n対象キーワード: {tags_str}"
+                    else:
+                        st.session_state["force_prompt"] = f"Agent-Reachを使って、「{pr_title}」について徹底的にディープリサーチして詳細を教えてください。"
+                    
+                    st.session_state["pending_research"] = None
+                    st.rerun()
+            with col_b:
+                if st.button("キャンセル", use_container_width=True):
+                    st.session_state["pending_research"] = None
+                    st.rerun()
+
+    tab_chat, tab_news = st.tabs(["💬 チャット", "📰 最新トピック＆ニュース"])
+
+    with tab_chat:
+        # これまでの会話履歴を表示
+        for msg in st.session_state.messages:
+            avatar = st.session_state["clone_avatar"] if msg["role"] == "assistant" else st.session_state["user_avatar"]
+            
+            with st.chat_message(msg["role"], avatar=avatar):
+                if msg["content"] == "HELLO_MSG_PLACEHOLDER":
+                    st.markdown(t["hello_msg"].format(st.session_state["clone_name"]))
+                else:
+                    st.markdown(msg["content"])
+
+        # force_prompt（ボタン等からの強制入力）があればそちらを優先、なければchat_input
+        prompt = st.session_state.get("force_prompt")
+        user_input = st.chat_input(t["chat_placeholder"].format(st.session_state["clone_name"]))
+        if user_input:
+            prompt = user_input
+            
+        if prompt:
+            # force_prompt を消費
+            st.session_state["force_prompt"] = None
+            
+            # ユーザーの入力を画面に表示
+            with st.chat_message("user", avatar=st.session_state["user_avatar"]):
+                st.markdown(prompt)
+            
+            # 履歴に追加
+            st.session_state.messages.append({"role": "user", "content": prompt})
+            
+            # クローンからの応答を生成・表示
+            with st.chat_message("assistant", avatar=st.session_state["clone_avatar"]):
+                with st.spinner(t["spinner_msg"]):
+                    try:
+                        # orchestratorのステータスコールバック
+                        def status_update(msg: str):
+                            st.session_state["last_activity"] = msg
+                            activity_placeholder.info(msg)
+
+                        # Orchestratorを呼び出す
+                        import orchestrator
+                        response_text, tracker = orchestrator.run(
+                            prompt, 
+                            response_language=st.session_state["ui_lang"], 
+                            status_callback=status_update,
+                            clone_name=st.session_state["clone_name"],
+                            user_name=st.session_state["user_name"],
+                            ai_engine=st.session_state["ai_engine"]
+                        )
+                        
+                        # サイドバーの完了更新
+                        completed_msg = "✅ 推論完了" if st.session_state["ui_lang"] == "日本語" else "✅ Inference Complete"
+                        st.session_state["last_activity"] = completed_msg
+                        activity_placeholder.success(completed_msg)
+                        
+                        st.session_state["last_cost"] = tracker.summary(st.session_state["ui_lang"])
+                        cost_placeholder.markdown(f"```text\n{st.session_state['last_cost']}\n```")
+                        
+                        # チャット画面には応答文章のみ表示
+                        final_text = response_text
+                        
+                        st.markdown(final_text)
+                        st.session_state.messages.append({"role": "assistant", "content": final_text})
+                    except Exception as e:
+                        error_msg = t["error_msg"].format(e)
+                        st.error(error_msg)
+                        st.session_state.messages.append({"role": "assistant", "content": error_msg})
+
+    with tab_news:
+        st.markdown('<h2 style="color:#ff4b4b;">📡 収集済みインテリジェンス</h2>', unsafe_allow_html=True)
+        st.caption("Agent-Reach (X/Reddit) が自律収集した最新のインテリジェンスです。")
+        
+        try:
+            conn = get_connection()
+            # trend_score と impact を取得に含める
+            topics = conn.execute("""
+                SELECT id, title, summary, trend_score, impact, created_at, source 
+                FROM knowledge 
+                WHERE source = 'trend_topic' 
+                ORDER BY created_at DESC LIMIT 20
+            """).fetchall()
+            
+            if not topics:
+                st.info("現在、収集済みの最新トピックはありません。パトロールが走るのをお待ちください。")
             else:
-                st.markdown(msg["content"])
-
-    # ユーザー入力
-    if prompt := st.chat_input(t["chat_placeholder"].format(st.session_state["clone_name"])):
-        
-        # ユーザーの入力を画面に表示
-        with st.chat_message("user", avatar=st.session_state["user_avatar"]):
-            st.markdown(prompt)
-        
-        # 履歴に追加
-        st.session_state.messages.append({"role": "user", "content": prompt})
-        
-        # クローンからの応答を生成・表示
-        with st.chat_message("assistant", avatar=st.session_state["clone_avatar"]):
-            with st.spinner(t["spinner_msg"]):
-                try:
-                    # orchestratorのステータスコールバック
-                    def status_update(msg: str):
-                        st.session_state["last_activity"] = msg
-                        activity_placeholder.info(msg)
-
-                    # Orchestratorを呼び出す
-                    import orchestrator
-                    response_text, tracker = orchestrator.run(
-                        prompt, 
-                        response_language=st.session_state["ui_lang"], 
-                        status_callback=status_update,
-                        clone_name=st.session_state["clone_name"],
-                        user_name=st.session_state["user_name"],
-                        ai_engine=st.session_state["ai_engine"]
-                    )
+                for row in topics:
+                    # トレンドに応じたバッジ
+                    trend_val = row['trend_score'] or 0
+                    badge_class = "badge-hot" if trend_val > 70 else "badge-intel" if trend_val > 40 else "badge-new"
+                    badge_label = "🔥 HOT" if trend_val > 70 else "📈 TREND" if trend_val > 40 else "🆕 NEW"
                     
-                    # サイドバーの完了更新
-                    completed_msg = "✅ 推論完了" if st.session_state["ui_lang"] == "日本語" else "✅ Inference Complete"
-                    st.session_state["last_activity"] = completed_msg
-                    activity_placeholder.success(completed_msg)
+                    # インパクト解析の表示判定
+                    impact_html = ""
+                    if row['impact'] and "分析中" not in row['impact']:
+                        impact_html = f"""
+                        <div style="background: rgba(255,100,100,0.08); border-left: 3px solid #ff4b4b; padding: 8px 12px; margin-bottom: 12px; border-radius: 4px;">
+                            <strong style="color: #ff4b4b; font-size: 0.75rem; text-transform: uppercase;">💥 インパクト解析</strong><br>
+                            <span style="font-size: 0.85rem; color: #ddd;">{row['impact']}</span>
+                        </div>
+                        """
                     
-                    st.session_state["last_cost"] = tracker.summary(st.session_state["ui_lang"])
-                    cost_placeholder.markdown(f"```text\n{st.session_state['last_cost']}\n```")
-                    
-                    # チャット画面には応答文章のみ表示
-                    final_text = response_text
-                    
-                    st.markdown(final_text)
-                    st.session_state.messages.append({"role": "assistant", "content": final_text})
-                except Exception as e:
-                    error_msg = t["error_msg"].format(e)
-                    st.error(error_msg)
-                    st.session_state.messages.append({"role": "assistant", "content": error_msg})
+                    with st.container():
+                        st.markdown(f"""
+                            <div class="discovery-card">
+                                <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px;">
+                                    <div>
+                                        <span class="metric-badge {badge_class}">{badge_label} {trend_val}%</span>
+                                        <span style="font-size: 11px; color: #777;">{row['created_at']}</span>
+                                    </div>
+                                    <span style="font-size: 10px; background: rgba(255,255,255,0.05); padding: 1px 5px; border-radius: 3px; color: #888;">{row['source']}</span>
+                                </div>
+                                <h3>{row['title']}</h3>
+                                {impact_html}
+                                <div style="font-size: 0.9rem; color: #aaa; line-height: 1.5; margin-bottom: 15px;">
+                                    {row['summary']}
+                                </div>
+                            </div>
+                        """, unsafe_allow_html=True)
+                        
+                        col_btn, _ = st.columns([2, 3])
+                        with col_btn:
+                            if st.button(f"🔍 徹底調査を開始", key=f"topic_search_{row['id']}", use_container_width=True):
+                                st.session_state["pending_research"] = {
+                                    "title": row['title'],
+                                    "summary": row['summary']
+                                }
+                                # 視覚的フィードバック
+                                st.toast("調査の準備をしています...", icon="🚀")
+                                st.rerun()
+                        st.markdown("<div style='margin-bottom: 25px;'></div>", unsafe_allow_html=True)
+            conn.close()
+        except Exception as e:
+            st.error(f"トピックのロードエラー: {e}")
 
     # メッセージが複数（ユーザーの質問が含まれる）ある場合はボタン群を表示
     if len(st.session_state.messages) > 1:

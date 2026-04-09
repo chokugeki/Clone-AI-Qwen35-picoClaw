@@ -2,6 +2,24 @@
 
 1. Web UI（ブラウザ）で起動する場合 [おすすめ]
 一番直感的にチャット画面などでやり取りができる方法です。専用の起動スクリプトが用意されています。
+現在の画面は WindowsのPowerShell が開いている状態ですね。
+
+ご指定の /home/toshiaki/sato-clone-org はLinux（WSL）の中のパスですので、ここから移動するには 一度Linux（WSL）の中に入る 必要があります。
+
+今の PS C:\Users\leoco\.gemini\antigravity> の状態から、以下の手順で入力してください。
+
+手順
+まず、WSL（Linux環境）を起動するため、以下を入力してEnterを押します。
+
+bash
+wsl
+画面の左側の文字が leoco@... や root@... のように変わり、文字色が緑などに変化したらLinuxの中に入れた合図です。続けて以下を入力してEnterを押します。
+
+bash
+cd /home/toshiaki/sato-clone-org
+これで無事に目的のディレクトリに移動できます！
+
+
 
 ターミナルで対象のディレクトリ（/home/toshiaki/sato-clone-org）に移動し、以下のコマンドを実行します。
 

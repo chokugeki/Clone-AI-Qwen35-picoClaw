@@ -22,9 +22,10 @@ from pathlib import Path
 _DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _DIR)
 from brain import init_db, store as brain_store, get_context_for, get_connection, get_interests, stats
-from orchestrator import call_agent, CostTracker, MAX_OUTPUT_CHARS
+from orchestrator import call_agent, direct_llm_call, CostTracker, MAX_OUTPUT_CHARS
 from crawler_status import update_status, remove_status
 from web_utils import crawl_urls
+from social_search import search_social
 
 # ==============================================================================
 # 定数
@@ -123,6 +124,8 @@ def run_patrol_once(config: dict = None) -> dict:
     if config is None:
         config = load_config()
     
+    ai_engine = config.get("ai_engine", "gemini/gemini-2.5-flash")
+    
     conn = get_connection()
     
     # 静的トピック + 動的トピック（興味）
@@ -193,148 +196,228 @@ def run_patrol_once(config: dict = None) -> dict:
     print()
     
     current_index = start_index
-    # 1回の実行で処理する最大トピック数（デフォルト10）
     max_process_per_run = config.get("max_topics", 10)
-    processed_count = 0
-    
-    while processed_count < max_process_per_run and processed_count < len(topics):
-        topic = topics[current_index]
-        print(f"【自動 / AUTO】 [{processed_count+1}/{len(topics)}] 調査中: {topic[:60]}...", flush=True)
-        update_status(
-            job_id=job_id,
-            crawler_type="patrol",
-            site=topic[:100],
-            total=len(topics),
-            crawled=processed_count,
-            data_bytes=total_data_bytes,
-            tags=collected_tags,
-            status="running"
-        )
-        
-        # 重複チェック（直近3日以内に同じトピックを調査していないか）
-        title_pattern = f"パトロール: {topic[:40]}"
-        recent_check = conn.execute(
-            "SELECT id FROM knowledge WHERE title = ? AND created_at >= datetime('now', '-3 days')",
-            (title_pattern,)
-        ).fetchone()
-        
-        if recent_check:
-            print("【自動 / AUTO】    ✅ 直近で調査済みのためスキップ")
-            current_index = (current_index + 1) % len(topics)
-            # スキップした場合は処理数(processed_count)に含めず、次のトピックを探す
-            continue
-        
-        crawl_depth = config.get("crawl_depth", 1)
-        
-        is_url_topic = topic.startswith("サイト巡回: http") or topic.startswith("http")
-        if is_url_topic:
+
+    # 今回のパトロール対象トピックを確定
+    target_topics = topics[current_index:current_index + max_process_per_run]
+    if not target_topics:
+        current_index = 0
+        target_topics = topics[:max_process_per_run]
+
+    print(f"【自動 / AUTO】 📋 議事録を作成中。OpenClawに全 {len(target_topics)} 件のパトロールを全権委譲します...", flush=True)
+    update_status(
+        job_id=job_id,
+        crawler_type="patrol",
+        site="OpenClaw 自律エージェントに委譲中",
+        total=len(topics),
+        crawled=current_index,
+        data_bytes=total_data_bytes,
+        tags=collected_tags,
+        status="running"
+    )
+
+    # URLトピックはPythonがコンテンツ取得、キーワードはOpenClawが自律調査する
+    crawl_depth = config.get("crawl_depth", 1)
+    pre_fetched_facts = {}  # URL -> facts のキャッシュ
+    keyword_topics = []
+
+    for topic in target_topics:
+        is_url = topic.startswith("サイト巡回: http") or topic.startswith("http")
+        if is_url:
             url_target = topic.replace("サイト巡回: ", "").strip()
-            print(f"【自動 / AUTO】    🕸️ URLクロール実行中 (深度: {crawl_depth}): {url_target}")
+            print(f"【自動 / AUTO】   🕸️ 事前クロール: {url_target[:60]}", flush=True)
             facts = crawl_urls(url_target, max_depth=crawl_depth)
-            
-            if not facts or facts.startswith("[エラー]"):
-                print(f"【自動 / AUTO】    ⚠️ クロール失敗: {facts[:60]}")
-                current_index = (current_index + 1) % len(topics)
-                processed_count += 1
-                continue
+            if facts and not facts.startswith("[エラー]"):
+                pre_fetched_facts[topic] = facts[:3000]
+            else:
+                print(f"【自動 / AUTO】   ⚠️ クロール失敗（スキップ）: {url_target[:40]}", flush=True)
         else:
-            # Researchエージェントに調査させる
-            research_prompt = (
-                f"以下のトピックについて、最新のニュースと事実を調査してください。\n"
-                f"事実のみを箇条書きで出力してください。\n\n"
-                f"トピック: {topic}"
+            keyword_topics.append(topic)
+
+    # ======================================================================
+    # Python直接実行パトロール (MCP/OpenClaw非依存)
+    # キーワード → social_search で Reddit/X 検索 → Gemini で分析
+    # URL → crawl_urls で取得済み → Gemini で分析
+    # ======================================================================
+    agenda_sections = []
+
+    # --- キーワードトピックの SNS 検索 (Python直接) ---
+    if keyword_topics:
+        print(f"【自動 / AUTO】 🔎 キーワード {len(keyword_topics)}件 のSNS検索を開始...", flush=True)
+        for kw_topic in keyword_topics:
+            # 「最新情報: 」等のプレフィックスを除去して検索クエリにする
+            search_query = kw_topic
+            for prefix in ["最新情報: ", "サイト巡回: ", "最新 "]:
+                if search_query.startswith(prefix):
+                    search_query = search_query[len(prefix):]
+            
+            print(f"【自動 / AUTO】   🌐 SNS検索: {search_query[:50]}", flush=True)
+            try:
+                social_results = search_social(search_query, platforms=["reddit", "twitter"])
+                social_text_parts = []
+                for platform, result_text in social_results.items():
+                    if result_text and not result_text.startswith("[Reddit エラー]") and not result_text.startswith("[X/Twitter] 「"):
+                        social_text_parts.append(result_text[:2000])
+                        print(f"【自動 / AUTO】     ✅ {platform}: {len(result_text)}文字取得", flush=True)
+                    else:
+                        print(f"【自動 / AUTO】     ⚠️ {platform}: 取得失敗/該当なし", flush=True)
+                
+                if social_text_parts:
+                    combined_social = "\n\n".join(social_text_parts)
+                    agenda_sections.append(
+                        f"【SNS検索結果】 元トピック: {kw_topic}\n{combined_social}"
+                    )
+            except Exception as e:
+                print(f"【自動 / AUTO】     ❌ SNS検索エラー: {e}", flush=True)
+
+    # --- 事前クロール済みURLコンテンツ ---
+    if pre_fetched_facts:
+        for topic, facts in pre_fetched_facts.items():
+            agenda_sections.append(
+                f"【事前収集済みコンテンツ】\n"
+                f"元URL: {topic}\n"
+                f"内容（抜粋）:\n{facts[:2000]}"
             )
-            
-            facts = call_agent("research", research_prompt, tracker)
-            
-            if "(応答を解析できませんでした)" in facts or "[エラー]" in facts or "[タイムアウト]" in facts:
-                print(f"【自動 / AUTO】    ⚠️ 調査失敗: {facts[:60]}")
-                current_index = (current_index + 1) % len(topics)
-                processed_count += 1
-                continue
-        
-        # 脳に保存（トピックと取得内容の両方からタグを抽出）
-        topic_tags = re.findall(r'[A-Za-z]{3,}|[\u4e00-\u9fff]{2,4}', topic)
-        content_tags = re.findall(r'[A-Za-z]{3,}|[\u4e00-\u9fff]{2,4}', facts[:1000])
-        
-        # 除外語（一般的な単語）の簡易フィルター（オプションだが、より質を上げるため）
-        stop_words = {"http", "https", "com", "www"}
-        combined_tags = [t.lower() for t in (topic_tags + content_tags) if t.lower() not in stop_words]
-        
-        # 重複排除と上位10件に制限
-        current_tags = list(dict.fromkeys(combined_tags))[:10]
-        current_tags.append("patrol")
-        
-        for ct in current_tags:
-            if ct not in collected_tags:
-                collected_tags.append(ct)
-        total_data_bytes += len(facts.encode('utf-8'))
-        
-        kid = brain_store(
-            conn,
-            title=f"パトロール: {topic[:40]}",
-            summary=facts[:200],
-            body=facts,
-            tags=current_tags,
-            source="patrol",
-            relevance=0.6,
+
+    if not agenda_sections:
+        print("【自動 / AUTO】 ⚠️ 調査可能なトピックがありませんでした。", flush=True)
+        processed_count = len(target_topics)
+        current_index = (current_index + len(target_topics)) % len(topics)
+    else:
+        full_agenda = "\n\n".join(agenda_sections)
+        patrol_prompt = (
+            f"あなたは「Sato Digital Clone」の自律パトロールAIです。\n"
+            f"以下はPythonが自動収集したSNS検索結果とWebコンテンツです。\n"
+            f"これらの情報を多角的に分析し、ユーザー（佐藤氏）にとって高い価値がある発見を抽出してください。\n\n"
+            f"【分析の指針】\n"
+            f"1. 単なる要約ではなく、その事実が将来どんな影響を与えるか（インパクト）を深く考察してください。\n"
+            f"2. 複数の情報源から共通するトレンドがあるか確認してください。\n"
+            f"3. 専門用語や固有名詞を正確に抽出し、タグとして整理してください。\n\n"
+            f"{full_agenda}\n\n"
+            f"━━━ 出力フォーマット（重要な発見ごとに繰り返す）━━━\n"
+            f"---REPORT_START---\n"
+            f"関連度: (0.0〜1.0)\n"
+            f"トレンドスコア: (0〜100 - 世間での話題性や急上昇度)\n"
+            f"見出し: (最も重要な事実を1行で)\n"
+            f"媒体: (X / Reddit / ニュースサイト 等)\n"
+            f"元トピック: (調査のきっかけとなったキーワード)\n"
+            f"タグ: (固有名詞・技術名を3〜7個、カンマ区切り)\n"
+            f"インパクト: (このニュースが業界や社会に与える短期的/長期的影響を2行で)\n"
+            f"レポート:\n"
+            f"(詳細な事実関係、技術的背景、そして佐藤氏への具体的な示唆を含む深い考察)\n"
+            f"---REPORT_END---"
         )
-        total_stored += 1
-        
-        # 佐藤氏の文脈を取得
-        context = get_context_for(topic)
-        
-        # Planningに有益性判定させる
-        judge_prompt = (
-            f"以下の「ニュース事実」が佐藤氏にとって有益かどうかを判定してください。\n"
-            f"回答は「関連度: X.X」（0.0〜1.0）と「理由: 一行」のフォーマットで。\n\n"
-            f"## 佐藤氏の文脈\n{context}\n\n"
-            f"## ニュース事実\n{facts[:500]}"
-        )
-        
-        judgment = call_agent("planning", judge_prompt, tracker)
-        
-        # 関連度をパース
-        relevance_match = re.search(r'関連度[:：]\s*([\d.]+)', judgment)
-        relevance_score = float(relevance_match.group(1)) if relevance_match else 0.5
-        
-        # relevanceを更新
-        conn.execute(
-            "UPDATE knowledge SET relevance = ? WHERE id = ?",
-            (min(1.0, relevance_score), kid)
-        )
-        conn.commit()
-        
-        result = {
-            "topic": topic,
-            "knowledge_id": kid,
-            "relevance": relevance_score,
-            "judgment": judgment[:200],
-            "is_alert": relevance_score >= alert_threshold,
+
+        print(f"【自動 / AUTO】 🤖 Gemini-Direct で分析開始（MCP非依存モード）...", flush=True)
+        _llm_start = time.time()
+        all_reports_text = direct_llm_call(patrol_prompt, ai_engine=ai_engine)
+        _llm_duration = time.time() - _llm_start
+        tracker.record("patrol_direct", len(patrol_prompt), len(all_reports_text), _llm_duration, model_name=ai_engine)
+        processed_count = len(target_topics)
+        current_index = (current_index + processed_count) % len(topics)
+
+        # 構造化レポートのパース
+        TAG_BLACKLIST = {
+            "http", "https", "com", "www", "url", "note", "net", "org", "jp",
+            "ログイン", "利用規約", "記事", "ニュース", "更新", "最新", "巡回", "パトロール", "patrol",
+            "要約", "考察", "分析", "レポート", "クリック", "メニュー", "一覧", "詳細", "続き",
+            "ai", "人工知能"
         }
-        results.append(result)
-        
-        if relevance_score >= alert_threshold:
-            alerts.append({
-                "timestamp": datetime.now().isoformat(),
-                "topic": topic,
+        reports_raw = all_reports_text.split("---REPORT_START---")[1:]
+        for raw_rep in reports_raw:
+            if "---REPORT_END---" in raw_rep:
+                rep = raw_rep.split("---REPORT_END---")[0].strip()
+            else:
+                rep = raw_rep.strip()
+            if not rep:
+                continue
+
+            relevance_match = re.search(r'関連度[:：]\s*([\d.]+)', rep)
+            relevance_score = float(relevance_match.group(1)) if relevance_match else 0.5
+
+            trend_match = re.search(r'トレンドスコア[:：]\s*(\d+)', rep)
+            trend_score = int(trend_match.group(1)) if trend_match else 50
+
+            current_tags = []
+            tags_match = re.search(r'タグ[:：]\s*(.*?)(?:\n|$|インパクト:|レポート:)', rep, re.IGNORECASE | re.DOTALL)
+            if tags_match:
+                raw_tags = re.split(r'[,，、\s]+', tags_match.group(1))
+                for t in raw_tags:
+                    t = t.strip().lower()
+                    if t and len(t) >= 2 and t not in TAG_BLACKLIST and not re.match(r'^[0-9.]+$', t):
+                        current_tags.append(t)
+            current_tags = list(dict.fromkeys(current_tags))[:7]
+            if not current_tags:
+                current_tags = ["patrol"]
+            else:
+                current_tags.append("patrol")
+            for ct in current_tags:
+                if ct not in collected_tags:
+                    collected_tags.append(ct)
+
+            impact_match = re.search(r'インパクト[:：]\s*(.*?)(?:\n|$|レポート:)', rep, re.IGNORECASE | re.DOTALL)
+            impact_text = impact_match.group(1).strip() if impact_match else ""
+
+            insight_match = re.search(r'レポート[:：]\s*(.*)', rep, re.IGNORECASE | re.DOTALL)
+            summary_insight = insight_match.group(1).strip() if insight_match else rep
+
+            headline_match = re.search(r'見出し[:：]\s*(.*?)(?:\n|$)', rep, re.IGNORECASE)
+            medium_match   = re.search(r'媒体[:：]\s*(.*?)(?:\n|$)', rep, re.IGNORECASE)
+            src_topic_match = re.search(r'元トピック[:：]\s*(.*?)(?:\n|$)', rep, re.IGNORECASE)
+
+            headline  = headline_match.group(1).strip()  if headline_match  else "自律パトロール レポート"
+            medium    = medium_match.group(1).strip()    if medium_match    else "Web"
+            src_topic = src_topic_match.group(1).strip() if src_topic_match else "自動"
+
+            tags_str = ", ".join([t for t in current_tags if t != "patrol"])
+            display_summary = f"**媒体**: {medium} | **元検索**: {src_topic} | **Trend**: {trend_score}%\n**タグ**: {tags_str}\n\n{summary_insight[:250]}..."
+            enriched_body   = f"【AIの深い考察と要約 (Agent-Reach自律収集)】\n{summary_insight}"
+
+            kid = brain_store(
+                conn,
+                title=headline,
+                summary=display_summary,
+                body=enriched_body,
+                tags=current_tags,
+                source="trend_topic",
+                relevance=min(1.0, relevance_score),
+                trend_score=trend_score,
+                impact=impact_text
+            )
+            total_stored += 1
+            total_data_bytes += len(rep.encode('utf-8'))
+
+            result = {
+                "topic": src_topic,
+                "knowledge_id": kid,
                 "relevance": relevance_score,
-                "summary": facts[:200],
-                "judgment": judgment[:200],
-            })
-            print(f"【自動 / AUTO】    🔔 有益! (関連度: {relevance_score:.1f})", flush=True)
-        else:
-            print(f"【自動 / AUTO】    📦 保存のみ (関連度: {relevance_score:.1f})", flush=True)
-        
-        # 次のループ準備
-        current_index = (current_index + 1) % len(topics)
-        processed_count += 1
-        
-        # コスト上限チェック
-        est_cost = _estimate_cost(tracker)
-        if est_cost >= max_cost:
-            print(f"\n  ⚠️ コスト上限到達 (${est_cost:.4f} >= ${max_cost})")
-            break
+                "judgment": summary_insight[:200],
+                "is_alert": relevance_score >= alert_threshold,
+            }
+            results.append(result)
+
+            if relevance_score >= alert_threshold:
+                alerts.append({
+                    "timestamp": datetime.now().isoformat(),
+                    "topic": src_topic,
+                    "relevance": relevance_score,
+                    "summary": summary_insight[:200],
+                })
+                print(f"【自動 / AUTO】   🔔 有益発見! {headline[:40]}... (関連度: {relevance_score:.1f})", flush=True)
+            else:
+                print(f"【自動 / AUTO】   📦 保存: {headline[:40]}... (関連度: {relevance_score:.1f})", flush=True)
+
+            update_status(
+                job_id=job_id,
+                crawler_type="patrol",
+                site=src_topic[:100],
+                total=len(topics),
+                crawled=current_index,
+                data_bytes=total_data_bytes,
+                tags=collected_tags,
+                status="running",
+                recent_finding=headline
+            )
             
     # レジューム状態を保存
     _save_state(current_index)

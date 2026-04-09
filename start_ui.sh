@@ -7,6 +7,15 @@ echo "======================================"
 echo " Starting Sato Clone Web UI (Streamlit)"
 echo "======================================"
 
+# Ensure virtual environment exists
+if [ ! -d "$DIR/.venv" ]; then
+    echo "Creating virtual environment..."
+    python3 -m venv "$DIR/.venv"
+fi
+
+# Activate virtual environment
+source "$DIR/.venv/bin/activate"
+
 # Install dependencies if needed
 echo "Checking dependencies..."
 python3 -m pip install -r "$DIR/infrastructure/requirements-ui.txt" || {
